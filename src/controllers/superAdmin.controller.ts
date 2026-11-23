@@ -38,10 +38,14 @@ export const getSuperAdminSummary = async (_req: Request, res: Response) => {
       prisma.order.count(),
       prisma.order.count({ where: { createdAt: { gte: last30 } } }),
       prisma.product.count(),
-      prisma.user.findFirst({
+      (await prisma.user.findFirst({
+        where: { role: "ADMIN", isPrimaryAdmin: true },
+        select: { id: true, username: true, email: true, phone: true, createdAt: true, isVerified: true, isPrimaryAdmin: true },
+      })) ||
+      (await prisma.user.findFirst({
         where: { role: "ADMIN" },
-        select: { id: true, username: true, email: true, phone: true, createdAt: true, isVerified: true },
-      }),
+        select: { id: true, username: true, email: true, phone: true, createdAt: true, isVerified: true, isPrimaryAdmin: true },
+      })),
     ]);
 
     const revenue = await prisma.order.aggregate({
@@ -91,19 +95,35 @@ export const getSuperAdminSummary = async (_req: Request, res: Response) => {
  */
 export const getAdminUser = async (_req: Request, res: Response) => {
   try {
-    const adminUser = await prisma.user.findFirst({
-      where: { role: "ADMIN" },
-      select: {
-        id: true,
-        username: true,
-        email: true,
-        phone: true,
-        isVerified: true,
-        createdAt: true,
-        updatedAt: true,
-        _count: { select: { orders: true } },
-      },
-    });
+    const adminUser =
+      (await prisma.user.findFirst({
+        where: { role: "ADMIN", isPrimaryAdmin: true },
+        select: {
+          id: true,
+          username: true,
+          email: true,
+          phone: true,
+          isVerified: true,
+          isPrimaryAdmin: true,
+          createdAt: true,
+          updatedAt: true,
+          _count: { select: { orders: true } },
+        },
+      })) ||
+      (await prisma.user.findFirst({
+        where: { role: "ADMIN" },
+        select: {
+          id: true,
+          username: true,
+          email: true,
+          phone: true,
+          isVerified: true,
+          isPrimaryAdmin: true,
+          createdAt: true,
+          updatedAt: true,
+          _count: { select: { orders: true } },
+        },
+      }));
 
     if (!adminUser) {
       return res.status(404).json({ message: "No Admin user found in this deployment." });

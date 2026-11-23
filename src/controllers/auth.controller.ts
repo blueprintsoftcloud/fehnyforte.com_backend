@@ -1,7 +1,8 @@
 import { Request, Response } from "express";
+import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { User, Otp, StaffProfile } from "../models/mongoose";
+import { User, Otp, StaffProfile, AppSetting } from "../models/mongoose";
 import { generateToken } from "../config/tokens";
 import {
   generateOtpCode,
@@ -39,18 +40,71 @@ export const signup = async (req: Request, res: Response) => {
     // Architecture: 1 SUPER_ADMIN (seeded only) + N ADMIN (partners running the same
     // business) + N CUSTOMERS.
     // - SUPER_ADMIN is never created via signup; the seed script is the only path.
-    // - First signup becomes ADMIN.
+    // - First signup becomes ADMIN (and is designated Primary Admin).
     // - Every subsequent signup is CUSTOMER.
-    const adminExists = await User.findOne({ role: "ADMIN" });
-    const role = adminExists ? "CUSTOMER" : "ADMIN";
+    const session = await mongoose.startSession();
+    let user: any;
+    let role = "CUSTOMER";
+    let isPrimaryAdmin = false;
 
-    const user = await User.create({
-      username,
-      email,
-      phone: String(phone),
-      password: hashedPassword,
-      role,
-    });
+    try {
+      await session.withTransaction(async () => {
+        // Serialize on the established coordination document to coordinate with Admin creation/deletion.
+        // upsert: false ensures that the coordination record must already be initialized via migration.
+        const coordDoc = await AppSetting.findOneAndUpdate(
+          { key: "PRIMARY_ADMIN_COORDINATION" },
+          { $set: { value: { action: "SIGNUP", timestamp: new Date() } } },
+          { upsert: false, session }
+        );
+        if (!coordDoc) {
+          throw new Error("PRIMARY_ADMIN_COORDINATION_UNINITIALIZED");
+        }
+
+        const adminExists = await User.findOne({ role: "ADMIN" }, null, { session });
+        role = adminExists ? "CUSTOMER" : "ADMIN";
+        isPrimaryAdmin = role === "ADMIN";
+
+        const created = await User.create(
+          [
+            {
+              username,
+              email,
+              phone: String(phone),
+              password: hashedPassword,
+              role,
+              isPrimaryAdmin,
+            },
+          ],
+          { session }
+        );
+        user = Array.isArray(created) ? created[0] : created;
+      });
+    } catch (createErr: any) {
+      const isPrimaryConflict =
+        (createErr?.code === 11000 || createErr?.name === "MongoServerError") &&
+        (createErr?.keyPattern?.isPrimaryAdmin ||
+          createErr?.message?.includes("uniq_primary_admin_only") ||
+          createErr?.message?.includes("isPrimaryAdmin"));
+
+      if (isPrimaryConflict && isPrimaryAdmin) {
+        // Another signup won the race to become the first ADMIN / Primary Admin.
+        // Fall back safely to creating this user as a CUSTOMER.
+        role = "CUSTOMER";
+        isPrimaryAdmin = false;
+        user = await User.create({
+          username,
+          email,
+          phone: String(phone),
+          password: hashedPassword,
+          role,
+          isPrimaryAdmin,
+        });
+      } else {
+        throw createErr;
+      }
+    } finally {
+      await session.endSession();
+    }
 
     await generateToken(
       { id: user.id, email: user.email ?? "", role: user.role },
@@ -70,6 +124,12 @@ export const signup = async (req: Request, res: Response) => {
       },
     });
   } catch (err: any) {
+    if (err?.message === "PRIMARY_ADMIN_COORDINATION_UNINITIALIZED") {
+      logger.error("signup failed: Primary Admin coordination document is not initialized");
+      return res.status(500).json({
+        Error: "Primary Admin coordination document is not initialized. Run migratePrimaryAdmin.ts --apply before mutating Admin accounts.",
+      });
+    }
     logger.error("signup error", err);
     if (err?.code === "P2002") {
       const field = err?.meta?.target?.includes("email") ? "email address" : "phone number";

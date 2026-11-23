@@ -75,6 +75,7 @@ const envSchema = z.object({
   MSG91_TEMPLATE_ORDER_CONFIRMATION: z.string().default(""),
   MSG91_TEMPLATE_ORDER_STATUS: z.string().default(""),
   MSG91_TEMPLATE_HEALTH_ALERT: z.string().default(""),
+  MSG91_TEMPLATE_ADMIN_ORDER_NOTIFICATION: z.string().default(""),
 
   // Shipping
   WAREHOUSE_LAT: z.string().default("9.9312"),

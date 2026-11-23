@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
+import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
-import { User, Product, Order, OrderItem, StaffProfile } from "../models/mongoose";
+import { User, Product, Order, OrderItem, StaffProfile, AppSetting } from "../models/mongoose";
 import logger from "../utils/logger";
 import { createAuditLog } from "../utils/auditLog";
 
@@ -421,7 +422,7 @@ export const getAllUsers = async (req: Request, res: Response) => {
 
     const [users, total] = await Promise.all([
       User.find(where)
-        .select('id username email phone role createdAt')
+        .select('id username email phone role isPrimaryAdmin createdAt')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(pageSize),
@@ -474,18 +475,89 @@ export const createAdminUser = async (req: Request, res: Response) => {
 
     const normalizedRole = role.toUpperCase() as "CUSTOMER" | "ADMIN" | "SUPER_ADMIN";
 
-    await User.create({
-      username,
-      email,
-      phone,
-      password: hashedPassword,
-      role: normalizedRole,
-      isVerified: true,
-    });
+    if (normalizedRole === "ADMIN") {
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          // Serialize on the established coordination document to prevent concurrent creation/deletion races.
+          // upsert: false ensures that the coordination record must already be initialized via migration.
+          const coordDoc = await AppSetting.findOneAndUpdate(
+            { key: "PRIMARY_ADMIN_COORDINATION" },
+            { $set: { value: { action: "CREATE_ADMIN", email, timestamp: new Date() } } },
+            { upsert: false, session }
+          );
+          if (!coordDoc) {
+            throw new Error("PRIMARY_ADMIN_COORDINATION_UNINITIALIZED");
+          }
+
+          const existingAdminCount = await User.countDocuments({ role: "ADMIN" }, { session });
+          const existingPrimaryCount = await User.countDocuments({ role: "ADMIN", isPrimaryAdmin: true }, { session });
+          // Designated as Primary Admin if no Admins exist, or if an Admin exists but no Primary Admin is currently designated
+          const isPrimaryAdmin = existingAdminCount === 0 || existingPrimaryCount === 0;
+
+          await User.create(
+            [
+              {
+                username,
+                email,
+                phone,
+                password: hashedPassword,
+                role: normalizedRole,
+                isPrimaryAdmin,
+                isVerified: true,
+              },
+            ],
+            { session }
+          );
+        });
+      } catch (createErr: any) {
+        const isPrimaryConflict =
+          (createErr?.code === 11000 || createErr?.name === "MongoServerError") &&
+          (createErr?.keyPattern?.isPrimaryAdmin ||
+            createErr?.message?.includes("uniq_primary_admin_only") ||
+            createErr?.message?.includes("isPrimaryAdmin"));
+
+        if (isPrimaryConflict) {
+          logger.warn(
+            "Primary Admin uniqueness conflict during concurrent first-Admin creation. Falling back to ordinary Admin.",
+            { email }
+          );
+          await User.create({
+            username,
+            email,
+            phone,
+            password: hashedPassword,
+            role: normalizedRole,
+            isPrimaryAdmin: false,
+            isVerified: true,
+          });
+        } else {
+          throw createErr;
+        }
+      } finally {
+        await session.endSession();
+      }
+    } else {
+      await User.create({
+        username,
+        email,
+        phone,
+        password: hashedPassword,
+        role: normalizedRole,
+        isPrimaryAdmin: false,
+        isVerified: true,
+      });
+    }
 
     await createAuditLog({ req, action: "CREATE_USER", entity: "User", details: { username, email, role: normalizedRole } });
     res.json({ message: `User created successfully with role: ${normalizedRole}.` });
   } catch (err: any) {
+    if (err?.message === "PRIMARY_ADMIN_COORDINATION_UNINITIALIZED") {
+      logger.error("createAdminUser failed: Primary Admin coordination document is not initialized");
+      return res.status(500).json({
+        Error: "Primary Admin coordination document is not initialized. Run migratePrimaryAdmin.ts --apply before mutating Admin accounts.",
+      });
+    }
     logger.error("createAdminUser error", err);
     if (err?.code === "P2002") {
       const field = err?.meta?.target?.includes("email") ? "email address" : "phone number";
@@ -539,7 +611,7 @@ export const updateUser = async (req: Request, res: Response) => {
         ...(phone !== undefined && { phone }),
       },
       { new: true }
-    ).select('id username email phone role');
+    ).select('id username email phone role isPrimaryAdmin');
 
     await createAuditLog({
       req,
@@ -561,7 +633,7 @@ export const deleteUser = async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
 
-    const target = await User.findById(id).select('id role');
+    const target = await User.findById(id).select("id role isPrimaryAdmin");
     if (!target) return res.status(404).json({ message: "User not found." });
     if (target.role === "SUPER_ADMIN") {
       return res.status(403).json({ message: "Cannot delete a Super Admin account." });
@@ -571,24 +643,183 @@ export const deleteUser = async (req: Request, res: Response) => {
     }
 
     if (target.role === "ADMIN") {
-      // Find all staff profiles managed by this admin
-      const staffProfiles = await StaffProfile.find({ managedBy: id });
-      const staffUserIds = staffProfiles.map((sp) => sp.userId);
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          // Serialize on the established coordination document to coordinate with Admin creation/promotion.
+          // upsert: false ensures that the coordination record must already be initialized via migration.
+          const coordDoc = await AppSetting.findOneAndUpdate(
+            { key: "PRIMARY_ADMIN_COORDINATION" },
+            { $set: { value: { action: "DELETE_ADMIN", targetId: id, timestamp: new Date() } } },
+            { upsert: false, session }
+          );
+          if (!coordDoc) {
+            throw new Error("PRIMARY_ADMIN_COORDINATION_UNINITIALIZED");
+          }
 
-      // Delete staff profiles
-      await StaffProfile.deleteMany({ managedBy: id });
+          const freshTarget = await User.findById(id).select("id role isPrimaryAdmin");
+          if (!freshTarget) {
+            throw new Error("TARGET_NOT_FOUND");
+          }
 
-      // Delete staff users
-      if (staffUserIds.length > 0) {
-        await User.deleteMany({ _id: { $in: staffUserIds } });
+          // Primary Admin deletion protection:
+          // If target is Primary Admin, count other ADMIN accounts under the lock.
+          // If other ADMIN accounts exist, block deletion.
+          if (freshTarget.isPrimaryAdmin) {
+            const otherAdminCount = await User.countDocuments(
+              {
+                role: "ADMIN",
+                _id: { $ne: id },
+              },
+              { session }
+            );
+
+            if (otherAdminCount > 0) {
+              throw new Error("PRIMARY_ADMIN_DELETE_BLOCKED");
+            }
+          }
+
+          // Staff cascade: only executes after Primary Admin deletion check is completely satisfied
+          const staffProfiles = await StaffProfile.find({ managedBy: id }, null, { session });
+          const staffUserIds = staffProfiles.map((sp) => sp.userId);
+
+          // Delete staff profiles
+          await StaffProfile.deleteMany({ managedBy: id }, { session });
+
+          // Delete staff users
+          if (staffUserIds.length > 0) {
+            await User.deleteMany({ _id: { $in: staffUserIds } }, { session });
+          }
+
+          await User.findByIdAndDelete(id, { session });
+        });
+      } finally {
+        await session.endSession();
       }
+    } else {
+      await User.findByIdAndDelete(id);
     }
 
-    await User.findByIdAndDelete(id);
-    await createAuditLog({ req, action: "DELETE_USER", entity: "User", entityId: id, details: { role: target.role } });
+    await createAuditLog({
+      req,
+      action: "DELETE_USER",
+      entity: "User",
+      entityId: id,
+      details: { role: target.role, wasPrimaryAdmin: target.isPrimaryAdmin },
+    });
     return res.json({ message: "User deleted successfully." });
   } catch (err: any) {
+    if (err?.message === "PRIMARY_ADMIN_COORDINATION_UNINITIALIZED") {
+      logger.error("deleteUser failed: Primary Admin coordination document is not initialized");
+      return res.status(500).json({
+        message: "Primary Admin coordination document is not initialized. Run migratePrimaryAdmin.ts --apply before mutating Admin accounts.",
+      });
+    }
+    if (err?.message === "PRIMARY_ADMIN_DELETE_BLOCKED") {
+      return res.status(400).json({
+        message:
+          "Cannot delete the Primary Admin while other Admin accounts exist. Please designate another Admin as Primary Admin before deleting this account.",
+      });
+    }
+    if (err?.message === "TARGET_NOT_FOUND") {
+      return res.status(404).json({ message: "User not found." });
+    }
     logger.error("deleteUser error", err);
     return res.status(500).json({ message: "Error deleting user." });
+  }
+};
+
+// PATCH /api/admin/users/:id/primary  (admin / super-admin)
+export const setPrimaryAdmin = async (req: Request, res: Response) => {
+  try {
+    const id = req.params.id as string;
+
+    const target = await User.findById(id).select("id username email phone role isPrimaryAdmin");
+    if (!target) {
+      return res.status(404).json({ message: "User not found." });
+    }
+
+    if (target.role !== "ADMIN") {
+      return res.status(400).json({
+        message: `Only eligible Admin accounts can be designated as Primary Admin. Account role is ${target.role}.`,
+      });
+    }
+
+    if (target.isPrimaryAdmin) {
+      return res.status(200).json({
+        message: "User is already designated as Primary Admin.",
+        user: target,
+      });
+    }
+
+    const session = await mongoose.startSession();
+    let updatedUser: any = null;
+    try {
+      await session.withTransaction(async () => {
+        // Serialize on the established coordination document to coordinate with Admin creation/deletion.
+        // upsert: false ensures that the coordination record must already be initialized via migration.
+        const coordDoc = await AppSetting.findOneAndUpdate(
+          { key: "PRIMARY_ADMIN_COORDINATION" },
+          { $set: { value: { action: "SET_PRIMARY_ADMIN", targetId: id, timestamp: new Date() } } },
+          { upsert: false, session }
+        );
+        if (!coordDoc) {
+          throw new Error("PRIMARY_ADMIN_COORDINATION_UNINITIALIZED");
+        }
+
+        // 1. Remove isPrimaryAdmin from current Primary Admin
+        await User.updateMany(
+          { isPrimaryAdmin: true },
+          { $set: { isPrimaryAdmin: false } },
+          { session }
+        );
+
+        // 2. Set isPrimaryAdmin on the target admin
+        const updated = await User.findOneAndUpdate(
+          { _id: id, role: "ADMIN" },
+          { $set: { isPrimaryAdmin: true } },
+          { session, new: true }
+        ).select("id username email phone role isPrimaryAdmin");
+
+        if (!updated) {
+          throw new Error("TARGET_NOT_FOUND_OR_ROLE_CHANGED");
+        }
+        updatedUser = updated;
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    await createAuditLog({
+      req,
+      action: "DESIGNATE_PRIMARY_ADMIN",
+      entity: "User",
+      entityId: id,
+      details: {
+        newPrimaryAdminId: id,
+        username: updatedUser.username,
+        email: updatedUser.email,
+      },
+    });
+
+    return res.status(200).json({
+      message: "Primary Admin designated successfully.",
+      user: updatedUser,
+    });
+  } catch (err: any) {
+    if (err?.message === "PRIMARY_ADMIN_COORDINATION_UNINITIALIZED") {
+      logger.error("setPrimaryAdmin failed: Primary Admin coordination document is not initialized");
+      return res.status(500).json({
+        message: "Primary Admin coordination document is not initialized. Run migratePrimaryAdmin.ts --apply before mutating Admin accounts.",
+      });
+    }
+    if (err?.message === "TARGET_NOT_FOUND_OR_ROLE_CHANGED") {
+      return res.status(404).json({ message: "Admin account not found or role was changed during update." });
+    }
+    if (err?.code === 11000 || err?.name === "MongoServerError") {
+      return res.status(409).json({ message: "Conflict occurred during Primary Admin designation. Please retry." });
+    }
+    logger.error("setPrimaryAdmin error", err);
+    return res.status(500).json({ message: "Error designating Primary Admin", error: err.message });
   }
 };

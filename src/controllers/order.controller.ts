@@ -10,7 +10,7 @@ import { orderStatusEmailPayload, orderConfirmationEmailPayload } from "../confi
 import { createAuditLog } from "../utils/auditLog";
 import { getWarehouseCoords, getShippingConfigFromDB } from "../utils/warehouseSettings";
 import { getAdminRecipients, getAdminAndStaffRecipients } from "../utils/notificationRecipients";
-import { sendEmail } from "../services/email.service";
+import { sendEmail, sendPrimaryAdminOrderNotification } from "../services/email.service";
 import { sendNotification } from "../services/notification.service";
 import { restoreStock, checkLowStock } from "../services/inventory.service";
 import { syncProductFromVariants } from "../utils/productVariant";
@@ -451,6 +451,13 @@ export const verifyPayment = async (req: Request, res: Response) => {
               logger.error("Order confirmation email failed", emailErr);
             }
           }
+
+          // Primary Admin order notification (customer order confirmed via Razorpay verification)
+          try {
+            await sendPrimaryAdminOrderNotification(updated.id);
+          } catch (adminEmailErr) {
+            logger.error("verifyPayment Primary Admin order notification failed", adminEmailErr);
+          }
         } catch (bgErr) {
           logger.error("verifyPayment post-response notify/email error", bgErr);
         }
@@ -618,6 +625,13 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
               } catch (emailErr) {
                 logger.error("[Razorpay Webhook] Order confirmation email failed", emailErr);
               }
+            }
+
+            // Primary Admin order notification (customer order confirmed via Razorpay webhook)
+            try {
+              await sendPrimaryAdminOrderNotification(updated.id);
+            } catch (adminEmailErr) {
+              logger.error("[Razorpay Webhook] Primary Admin order notification failed", adminEmailErr);
             }
           } catch (bgErr) {
             logger.error("[Razorpay Webhook] Post-processing notification/email error", bgErr);
@@ -902,6 +916,13 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
           } catch (emailErr) {
             logger.error("POD order confirmation email failed", emailErr);
           }
+        }
+
+        // Primary Admin order notification (customer order placed and confirmed via POD)
+        try {
+          await sendPrimaryAdminOrderNotification(order.id);
+        } catch (adminEmailErr) {
+          logger.error("placeOrderPOD Primary Admin order notification failed", adminEmailErr);
         }
       } catch (bgErr) {
         logger.error("placeOrderPOD post-response notify/email error", bgErr);
@@ -1700,6 +1721,13 @@ export const updateStatus = async (req: Request, res: Response) => {
       });
     }
 
+    // QR orders can only be confirmed once from PROCESSING
+    if (order.paymentMethod === "QR" && orderStatus === "CONFIRMED" && order.orderStatus !== "PROCESSING") {
+      return res.status(400).json({
+        message: `Order #${id.slice(-6)} is already ${order.orderStatus.toLowerCase()} and cannot be confirmed again.`,
+      });
+    }
+
     // Resolving the courier before the order update means a bad delivery-partner
     // reference never gets past this point — validate.middleware already guarantees
     // one of {deliveryPartnerId, newDeliveryPartnerName} or noDeliveryPartner is present
@@ -1748,6 +1776,7 @@ export const updateStatus = async (req: Request, res: Response) => {
     // CANCELLED or RETURNED enqueues the stock restore — closes the same double-submit race as
     // cancelOrder() above (an admin double-clicking "cancel"/"return", or two open tabs).
     let updated;
+    let isQrConfirmation = false;
     if (orderStatus === "CANCELLED" || orderStatus === "RETURNED") {
       const cancelExtra: Record<string, unknown> = {};
       const shouldRefund = orderStatus === "CANCELLED" && refundPayment === true && order.paymentStatus === "PAID";
@@ -1816,10 +1845,24 @@ export const updateStatus = async (req: Request, res: Response) => {
         extraData.paymentStatus = "PAID";
       }
 
+      isQrConfirmation = order.paymentMethod === "QR" && order.orderStatus === "PROCESSING" && orderStatus === "CONFIRMED";
+      const whereCondition: Record<string, any> = { id };
+      if (isQrConfirmation) {
+        whereCondition.orderStatus = "PROCESSING";
+      }
+
       updated = await prisma.order.update({
-        where: { id },
+        where: whereCondition,
         data: { orderStatus, ...shippingData, ...extraData },
       });
+
+      if (!updated) {
+        return res.status(400).json({
+          message: isQrConfirmation
+            ? `Order #${id.slice(-6)} is already confirmed or cannot be transitioned from processing.`
+            : `Order #${id.slice(-6)} update failed or order state has changed.`,
+        });
+      }
 
       if (isDeliveredPending) {
         await prisma.paymentLog.create({
@@ -1850,6 +1893,18 @@ export const updateStatus = async (req: Request, res: Response) => {
     const adminIds = await getAdminRecipients();
     await notifyUsers(req, id, `Admin ${admin!.username} updated Order #${shortId} to ${orderStatus}`, "ORDER_UPDATE", adminId, adminIds);
     await notifyUsers(req, id, `Your order #${shortId} status has been updated to: ${orderStatus}`, "ORDER_UPDATE", adminId, [order.userId]);
+
+    // Primary Admin order notification for QR payment:
+    // Only sent after successful payment verification and atomic CAS transition from PROCESSING to CONFIRMED.
+    if (isQrConfirmation) {
+      void (async () => {
+        try {
+          await sendPrimaryAdminOrderNotification(id);
+        } catch (adminEmailErr) {
+          logger.error("updateStatus Primary Admin order notification failed (QR confirmation)", adminEmailErr);
+        }
+      })();
+    }
 
     // Send order-status email to customer
     try {
@@ -2415,7 +2470,7 @@ export const getProductsForAdminOrder = async (req: Request, res: Response) => {
       prisma.product.findMany({
         where,
         select: {
-          id: true, name: true, code: true, image: true, description: true, price: true, stock: true,
+          id: true, name: true, code: true, image: true, description: true, price: true, discount: true, stock: true,
           category: { select: { id: true, name: true } },
         },
         orderBy: { name: "asc" },

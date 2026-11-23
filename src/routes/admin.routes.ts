@@ -14,6 +14,7 @@ import {
   createAdminUser,
   updateUser,
   deleteUser,
+  setPrimaryAdmin,
 } from "../controllers/admin.controller";
 import { validate } from "../middleware/validate.middleware";
 import { createUserSchema } from "../schemas/user.schema";
@@ -51,6 +52,7 @@ const router = Router();
 router.get("/users", authMiddleware, adminMiddleware, getAllUsers);
 router.post("/users", authMiddleware, adminMiddleware, validate(createUserSchema), createAdminUser);
 router.patch("/users/:id", authMiddleware, adminMiddleware, updateUser);
+router.patch("/users/:id/primary", authMiddleware, adminMiddleware, setPrimaryAdmin);
 router.delete("/users/:id", authMiddleware, adminMiddleware, deleteUser);
 
 // Admin profile — never gated (admin always needs profile access)

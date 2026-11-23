@@ -54,12 +54,19 @@ export const orderConfirmationEmailPayload = (
   },
 });
 
-/** Minimal HTML-escaping for values interpolated into SHIPPING_BLOCK_HTML below —
- * courier name/tracking id/note are admin-entered free text, not fixed enum labels
- * like the other variables in this file, so they need escaping before going into
- * a raw HTML string we build ourselves. */
-const escapeHtml = (s: string): string =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/**
+ * Safely escapes dynamic text before interpolation into raw HTML strings.
+ * Prevents HTML injection while avoiding double-escaping of existing entities.
+ */
+export const escapeHtml = (s: string | null | undefined): string => {
+  if (!s) return "";
+  return String(s)
+    .replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[a-f\d]+);)/gi, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+};
 
 // ── Order status update ──
 // Template needs: {{ORDER_ID}}, {{CUSTOMER_NAME}}, {{STATUS_LABEL}},
@@ -129,3 +136,154 @@ export const healthAlertEmailPayload = (subject: string, message: string) => ({
     ALERT_MESSAGE: message,
   },
 });
+
+export interface AdminOrderNotificationItem {
+  name: string;
+  variantName?: string | null;
+  quantity: number;
+  price: number;
+}
+
+export interface AdminOrderNotificationEmailData {
+  orderId: string;
+  orderCreatedAt?: Date | string;
+  customer: {
+    name?: string;
+    email?: string;
+    phone?: string;
+  };
+  items: AdminOrderNotificationItem[];
+  financials: {
+    subtotal: number;
+    discount: number;
+    shippingFee: number;
+    tax?: number;
+    totalAmount: number;
+    currency?: string;
+  };
+  shippingAddress?: {
+    fullAddress?: string;
+    city?: string;
+    state?: string;
+    zipCode?: string;
+    country?: string;
+  };
+  payment: {
+    method: string;
+    status: string;
+    reference?: string | null;
+  };
+  primaryAdminName?: string;
+}
+
+// ── Primary Admin Order Notification — sent whenever a customer places an order ──
+// Template needs:
+// {{ORDER_ID}}, {{SHORT_ORDER_ID}}, {{ORDER_DATE}},
+// {{CUSTOMER_NAME}}, {{CUSTOMER_EMAIL}}, {{CUSTOMER_PHONE}},
+// {{ITEMS_COUNT}}, {{ITEMS_SUMMARY}}, {{ITEMS_HTML}},
+// {{SUBTOTAL}}, {{DISCOUNT}}, {{SHIPPING_FEE}}, {{TAX_AMOUNT}}, {{TOTAL_AMOUNT}}, {{CURRENCY}},
+// {{PAYMENT_METHOD}}, {{PAYMENT_STATUS}}, {{PAYMENT_REFERENCE}},
+// {{SHIPPING_ADDRESS}}, {{SHIPPING_CITY}}, {{SHIPPING_STATE}}, {{SHIPPING_PINCODE}}, {{SHIPPING_COUNTRY}},
+// {{PRIMARY_ADMIN_NAME}}
+export const adminOrderNotificationEmailPayload = (data: AdminOrderNotificationEmailData) => {
+  const shortId = data.orderId.slice(-6);
+  const currency = data.financials.currency || "INR";
+
+  let formattedDate = "N/A";
+  if (data.orderCreatedAt) {
+    try {
+      formattedDate = new Date(data.orderCreatedAt).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        dateStyle: "medium",
+        timeStyle: "short",
+      });
+    } catch {
+      formattedDate = String(data.orderCreatedAt);
+    }
+  }
+
+  const items = data.items || [];
+  const itemsCount = items.reduce((sum, item) => sum + (item.quantity || 1), 0);
+
+  // Plain-text summary for basic template engines
+  const itemsSummary = items.length > 0
+    ? items
+        .map((item) => {
+          const variantStr = item.variantName ? ` (${item.variantName})` : "";
+          const unitPrice = Number(item.price || 0).toFixed(2);
+          const lineTotal = (Number(item.quantity || 1) * Number(item.price || 0)).toFixed(2);
+          return `• ${item.name}${variantStr} x ${item.quantity} @ ₹${unitPrice} = ₹${lineTotal}`;
+        })
+        .join("\n")
+    : "No items listed";
+
+  // Pre-rendered HTML table for MSG91 templates that support HTML variables
+  const itemsHtml = items.length > 0
+    ? `<table style="width:100%; border-collapse:collapse; margin:14px 0; font-size:13px; color:#1e293b; font-family:sans-serif;">
+        <thead>
+          <tr style="border-bottom:2px solid #e2e8f0; text-align:left; background:#f8fafc;">
+            <th style="padding:8px 6px; font-weight:700; color:#334155;">Product</th>
+            <th style="padding:8px 6px; font-weight:700; text-align:center; color:#334155;">Qty</th>
+            <th style="padding:8px 6px; font-weight:700; text-align:right; color:#334155;">Unit Price</th>
+            <th style="padding:8px 6px; font-weight:700; text-align:right; color:#334155;">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items
+            .map((item) => {
+              const unitPrice = Number(item.price || 0).toFixed(2);
+              const lineTotal = (Number(item.quantity || 1) * Number(item.price || 0)).toFixed(2);
+              return `<tr style="border-bottom:1px solid #f1f5f9;">
+                <td style="padding:8px 6px;">
+                  <div style="font-weight:600; color:#0f172a;">${escapeHtml(item.name)}</div>
+                  ${item.variantName ? `<div style="font-size:11px; color:#64748b; margin-top:2px;">Option: ${escapeHtml(item.variantName)}</div>` : ""}
+                </td>
+                <td style="padding:8px 6px; text-align:center; color:#334155;">${item.quantity}</td>
+                <td style="padding:8px 6px; text-align:right; color:#334155;">₹${unitPrice}</td>
+                <td style="padding:8px 6px; text-align:right; font-weight:600; color:#0f172a;">₹${lineTotal}</td>
+              </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>`
+    : `<p style="color:#64748b; font-style:italic; margin:12px 0;">No items listed</p>`;
+
+  const shippingAddr = data.shippingAddress;
+  const shippingAddressText = shippingAddr?.fullAddress
+    ? escapeHtml(shippingAddr.fullAddress)
+    : "N/A";
+
+  return {
+    templateId: env.MSG91_TEMPLATE_ADMIN_ORDER_NOTIFICATION,
+    variables: {
+      ORDER_ID: data.orderId,
+      SHORT_ORDER_ID: shortId,
+      ORDER_DATE: formattedDate,
+      CUSTOMER_NAME: escapeHtml(data.customer.name || "Customer"),
+      CUSTOMER_EMAIL: data.customer.email || "N/A",
+      CUSTOMER_PHONE: data.customer.phone || "N/A",
+      ITEMS_COUNT: String(itemsCount),
+      ITEMS_SUMMARY: itemsSummary,
+      ITEMS_HTML: itemsHtml,
+      SUBTOTAL: Number(data.financials.subtotal || 0).toFixed(2),
+      DISCOUNT: Number(data.financials.discount || 0).toFixed(2),
+      SHIPPING_FEE: Number(data.financials.shippingFee || 0).toFixed(2),
+      TAX_AMOUNT: Number(data.financials.tax || 0).toFixed(2),
+      TAX: Number(data.financials.tax || 0).toFixed(2),
+      TOTAL_AMOUNT: Number(data.financials.totalAmount || 0).toFixed(2),
+      CURRENCY: currency,
+      PAYMENT_METHOD: data.payment.method,
+      PAYMENT_STATUS: data.payment.status,
+      PAYMENT_REFERENCE: data.payment.reference || "N/A",
+      TRANSACTION_ID: data.payment.reference || "N/A",
+      SHIPPING_ADDRESS: shippingAddressText,
+      DELIVERY_ADDRESS: shippingAddressText,
+      SHIPPING_CITY: escapeHtml(shippingAddr?.city || "N/A"),
+      SHIPPING_STATE: escapeHtml(shippingAddr?.state || "N/A"),
+      SHIPPING_PINCODE: escapeHtml(shippingAddr?.zipCode || "N/A"),
+      SHIPPING_COUNTRY: escapeHtml(shippingAddr?.country || "India"),
+      PRIMARY_ADMIN_NAME: escapeHtml(data.primaryAdminName || "Primary Admin"),
+      STORE_NAME: env.MSG91_EMAIL_FROM_NAME || "Fehny",
+    },
+  };
+};

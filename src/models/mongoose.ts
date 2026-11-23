@@ -33,6 +33,7 @@ export interface IUser extends Document {
   phone: string;
   password?: string;
   role: string;
+  isPrimaryAdmin: boolean;
   isVerified: boolean;
   refreshToken?: string;
   avatar?: string;
@@ -52,6 +53,7 @@ const UserSchema = new Schema<IUser>(
     phone: { type: String, unique: true, required: true },
     password: String,
     role: { type: String, enum: RoleEnum, default: 'CUSTOMER' },
+    isPrimaryAdmin: { type: Boolean, default: false },
     isVerified: { type: Boolean, default: false },
     refreshToken: String,
     refreshTokenFamily: String,
@@ -68,6 +70,17 @@ const UserSchema = new Schema<IUser>(
   { timestamps: true }
 );
 UserSchema.index({ role: 1 });
+UserSchema.index(
+  { isPrimaryAdmin: 1 },
+  {
+    name: 'uniq_primary_admin_only',
+    unique: true,
+    partialFilterExpression: {
+      role: 'ADMIN',
+      isPrimaryAdmin: true,
+    },
+  }
+);
 
 export const User = mongoose.model<IUser>('User', UserSchema);
 
@@ -900,6 +913,8 @@ export interface IAppSetting extends Document {
   updatedAt: Date;
 }
 
+export const RESERVED_APP_SETTING_KEYS = ["PRIMARY_ADMIN_COORDINATION"] as const;
+
 const AppSettingSchema = new Schema<IAppSetting>(
   {
     key: { type: String, required: true },
@@ -908,6 +923,20 @@ const AppSettingSchema = new Schema<IAppSetting>(
   { timestamps: true }
 );
 AppSettingSchema.index({ key: 1 }, { unique: true });
+
+// Protect reserved system coordination records from generic deletion
+AppSettingSchema.pre(["deleteOne", "deleteMany", "findOneAndDelete"], function (next) {
+  const filter = this.getFilter();
+  if (filter) {
+    const isTargetingReserved =
+      filter.key === "PRIMARY_ADMIN_COORDINATION" ||
+      (Array.isArray(filter.key?.$in) && filter.key.$in.includes("PRIMARY_ADMIN_COORDINATION"));
+    if (isTargetingReserved) {
+      return next(new Error("RESERVED_SYSTEM_SETTING_CANNOT_BE_DELETED"));
+    }
+  }
+  next();
+});
 
 export const AppSetting = mongoose.model<IAppSetting>('AppSetting', AppSettingSchema);
 
